@@ -287,6 +287,30 @@ function extractTimestampWithMemory(msg, tsDB) {
   return null;
 }
 
+// 补丁：给没有时间戳的用户消息补上网关收到时的时间
+function stampUserMessagesForTimeline(kelivoMessages, oldTimeline, tsDB) {
+  const users = kelivoMessages.filter(m => m.role === "user");
+  const lastUser = users[users.length - 1];
+  if (lastUser && !extractTimestamp(normalizeContentToText(lastUser.content))) {
+    const fp = makeFingerprint(lastUser);
+    const oldUsers = oldTimeline.filter(m => m.role === "user");
+    const oldLast = oldUsers[oldUsers.length - 1];
+    const isRetry = oldLast && makeFingerprintStripped(oldLast) === fp;
+    if (!tsDB[fp] || !isRetry) {
+      tsDB[fp] = new Date().toISOString();
+      saveTimestampDB(tsDB);
+    }
+  }
+  return kelivoMessages.map(m => {
+    if (m.role !== "user") return m;
+    const text = normalizeContentToText(m.content);
+    if (extractTimestamp(text)) return m;
+    const fp = makeFingerprint(m);
+    if (!tsDB[fp]) return m;
+    return { ...m, content: `${formatDateTimeInTimeZone(new Date(tsDB[fp]), TIME_ZONE)} ${text}` };
+  });
+}
+
 // ========================
 // 消息判断
 // ========================
@@ -584,7 +608,9 @@ app.post("/v1/chat/completions", async (req, reply) => {
     }
     if (tsDBDirty) saveTimestampDB(tsDB);
 
-    const finalTimeline = buildTimeline(kelivoMessages, tsDB);
+    // 补丁：Kelivo 没带时间戳时，用网关收到消息的时间给用户消息记时（只写进时间线，不改发给模型的内容）
+    const timelineInput = stampUserMessagesForTimeline(kelivoMessages, oldTimeline, tsDB);
+    const finalTimeline = buildTimeline(timelineInput, tsDB);
     saveTimeline(finalTimeline);
 
     // Kelivo 发图时 content 常是数组。默认原样透传给视觉模型；

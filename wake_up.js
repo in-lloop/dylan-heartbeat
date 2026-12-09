@@ -155,8 +155,46 @@ async function sendPushNotification({ title, body }) {
   return { ok: true, providerLabel: "Bark" };
 }
 
+// 补丁：按星期设置"安静时段"（安静时段 = 夜间策略）。
+// WAKE_NIGHT_SCHEDULE 例："wed,thu=2-8;default=3-11"（小时，左闭右开，按 TIME_ZONE）
+// 未设置时沿用原来的 WAKE_DAY_START_HOUR / WAKE_DAY_END_HOUR。
+const WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+function getWeekdayKeyInTimeZone(date) {
+  const name = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, weekday: "short" }).format(date);
+  return name.slice(0, 3).toLowerCase();
+}
+
+function parseNightSchedule(raw) {
+  const rules = {};
+  for (const part of String(raw || "").split(";")) {
+    const [daysRaw, rangeRaw] = part.split("=");
+    if (!daysRaw || !rangeRaw) continue;
+    const m = rangeRaw.trim().match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
+    if (!m) continue;
+    const range = [Number(m[1]), Number(m[2])];
+    for (const d of daysRaw.split(",")) {
+      const key = d.trim().toLowerCase().slice(0, 3);
+      if (key === "def" || WEEKDAY_KEYS.includes(key)) rules[key === "def" ? "default" : key] = range;
+    }
+  }
+  return rules;
+}
+
+function inHourRange(hour, start, end) {
+  if (start === end) return false;
+  if (start < end) return hour >= start && hour < end;
+  return hour >= start || hour < end;
+}
+
 function isDayTime(date = new Date()) {
   const hour = getHourInTimeZone(date, TIME_ZONE);
+  const schedule = parseNightSchedule(process.env.WAKE_NIGHT_SCHEDULE);
+  if (Object.keys(schedule).length > 0) {
+    const range = schedule[getWeekdayKeyInTimeZone(date)] || schedule.default;
+    if (!range) return true;
+    return !inHourRange(hour, range[0], range[1]);
+  }
   const start = readNumberEnv("WAKE_DAY_START_HOUR", 10, { min: 0, max: 23 });
   const end = readNumberEnv("WAKE_DAY_END_HOUR", 24, { min: 1, max: 24 });
   if (start === end) return true;
@@ -609,7 +647,14 @@ ${historyText}`
 // 从第一个有效坐标开始，所有路径都指向同一处。此阈值已锁定。
 function getCheckIntervalMs() {
   // 批注 2026-06-26：公开版允许用户在管理页调整唤醒检查频率；默认值保持旧版白天10分钟、夜间2小时。
-  return getCheckIntervalMinutes(new Date()) * 60 * 1000;
+  // 补丁：如果下一次检查会跨过白天/夜间的分界，就在分界处提前检查，避免夜间长间隔拖到白天
+  const now = new Date();
+  const minutes = getCheckIntervalMinutes(now);
+  const state = isDayTime(now);
+  for (let m = 1; m < minutes; m++) {
+    if (isDayTime(new Date(now.getTime() + m * 60 * 1000)) !== state) return m * 60 * 1000;
+  }
+  return minutes * 60 * 1000;
 }
 
 async function scheduleNextCheck() {
