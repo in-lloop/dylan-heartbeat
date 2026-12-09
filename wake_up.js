@@ -471,7 +471,7 @@ async function runWakeUp() {
       return !c.includes("<memories>") && !c.includes("记忆库使用策略");
     })
     // 补丁：只给唤醒模型看最近 N 条（默认 20），避免整段长记录让它跳着读、回复很早以前的话
-    .slice(-readNumberEnv("WAKE_HISTORY_LIMIT", 20, { min: 1 }))
+    .slice(-readNumberEnv("WAKE_HISTORY_LIMIT", 50, { min: 1 }))
     .map(msg => {
       const userDisplay = process.env.USER_DISPLAY_NAME || "用户";
       const aiDisplay = process.env.AI_DISPLAY_NAME || "AI";
