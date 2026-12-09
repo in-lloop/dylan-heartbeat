@@ -58,7 +58,8 @@ function getDiaryTimeString(date = new Date()) {
 // 批注 2026-07-11：日记只接受模型显式输出的 [DIARY] 块，避免把普通推送内容误写进本地日记。
 function extractDiaryFromResponse(text) {
   const diaryBlocks = [];
-  const remainingText = String(text || "").replace(/\[DIARY\]([\s\S]*?)\[\/DIARY\]/gi, (_, content) => {
+  const remainingText = String(text || "")// 补丁：兼容 [/DIARY]、[END_DIARY]、[DIARY_END] 等结束标记；没写结束标记时，把 [DIARY] 后面的全部当日记，不发进推送
+    .replace(/\[DIARY\]([\s\S]*?)(?:\[\s*(?:\/\s*DIARY|END[_\s-]?DIARY|DIARY[_\s-]?END)\s*\]|$)/gi, (_, content) => {
     const diary = String(content || "").trim();
     if (diary) diaryBlocks.push(diary);
     return "";
@@ -469,6 +470,8 @@ async function runWakeUp() {
       const c = normalizeContentToText(msg.content);
       return !c.includes("<memories>") && !c.includes("记忆库使用策略");
     })
+    // 补丁：只给唤醒模型看最近 N 条（默认 20），避免整段长记录让它跳着读、回复很早以前的话
+    .slice(-readNumberEnv("WAKE_HISTORY_LIMIT", 20, { min: 1 }))
     .map(msg => {
       const userDisplay = process.env.USER_DISPLAY_NAME || "用户";
       const aiDisplay = process.env.AI_DISPLAY_NAME || "AI";
