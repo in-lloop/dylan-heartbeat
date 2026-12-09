@@ -287,29 +287,71 @@ function extractTimestampWithMemory(msg, tsDB) {
   return null;
 }
 
-// 补丁：给没有时间戳的用户消息补上网关收到时的时间
-function stampUserMessagesForTimeline(kelivoMessages, oldTimeline, tsDB) {
-  const users = kelivoMessages.filter(m => m.role === "user");
-  const lastUser = users[users.length - 1];
-  if (lastUser && !extractTimestamp(normalizeContentToText(lastUser.content))) {
-    const fp = makeFingerprint(lastUser);
-    const oldUsers = oldTimeline.filter(m => m.role === "user");
-    const oldLast = oldUsers[oldUsers.length - 1];
-    const isRetry = oldLast && makeFingerprintStripped(oldLast) === fp;
-    if (!tsDB[fp] || !isRetry) {
-      tsDB[fp] = new Date().toISOString();
-      saveTimestampDB(tsDB);
-    }
+// 补丁：给没有时间戳的用户消息补上网关收到时的时间。
+// 用"上一条消息 + 这条消息"做指纹，避免"嗯""好"这类重复短句互相串时间；
+// 单独存一个文件，不污染原来的时间戳记忆库。
+const ARRIVAL_DB_FILE = runtimeFile("message_arrival_times.json");
+
+function loadArrivalDB() {
+  if (!fs.existsSync(ARRIVAL_DB_FILE)) return {};
+  try { return fs.readJsonSync(ARRIVAL_DB_FILE); } catch { return {}; }
+}
+
+function makeArrivalKey(msg, prevMsg) {
+  const prev = prevMsg ? stripLeadingTimestamp(normalizeContentToText(prevMsg.content)).slice(-80) : "";
+  const cur = normalizeContentToText(msg.content).trim().slice(0, 150);
+  return `${prevMsg ? prevMsg.role : "none"}::${prev}||user::${cur}`;
+}
+
+// 返回 Map(消息对象 -> Date)，只包含没有自带时间戳、但网关记录过到达时间的用户消息
+function computeUserArrivalTimes(kelivoMessages) {
+  const db = loadArrivalDB();
+  const dialog = kelivoMessages.filter(m => m.role === "user" || m.role === "assistant");
+  const timeMap = new Map();
+  let lastUserIdx = -1;
+  for (let i = 0; i < dialog.length; i++) if (dialog[i].role === "user") lastUserIdx = i;
+  let dirty = false;
+  for (let i = 0; i < dialog.length; i++) {
+    const m = dialog[i];
+    if (m.role !== "user") continue;
+    if (extractTimestamp(normalizeContentToText(m.content))) continue;
+    const key = makeArrivalKey(m, dialog[i - 1]);
+    if (i === lastUserIdx && !db[key]) { db[key] = new Date().toISOString(); dirty = true; }
+    if (db[key]) timeMap.set(m, new Date(db[key]));
   }
+  if (dirty) writeJsonAtomicSync(ARRIVAL_DB_FILE, db);
+  return timeMap;
+}
+
+function stampUserMessagesForTimeline(kelivoMessages, timeMap) {
   return kelivoMessages.map(m => {
-    if (m.role !== "user") return m;
+    if (!timeMap.has(m)) return m;
     const text = normalizeContentToText(m.content);
-    if (extractTimestamp(text)) return m;
-    const fp = makeFingerprint(m);
-    if (!tsDB[fp]) return m;
-    return { ...m, content: `${formatDateTimeInTimeZone(new Date(tsDB[fp]), TIME_ZONE)} ${text}` };
+    return { ...m, content: `${formatDateTimeInTimeZone(timeMap.get(m), TIME_ZONE)} ${text}` };
   });
 }
+
+// 没自带时间戳的用户消息只认网关记录的到达时间，不再按内容去猜
+function getMessageTimeForInjection(msg, tsDB, timeMap) {
+  if (timeMap.has(msg)) return timeMap.get(msg);
+  if (msg.role === "user" && !extractTimestamp(normalizeContentToText(msg.content))) return null;
+  return extractTimestampWithMemory(msg, tsDB);
+}
+
+// 清理上一版补丁写进时间戳记忆库的到达时间（它们带秒/毫秒，正常记录只精确到分钟）
+function cleanupOldArrivalEntries() {
+  try {
+    const db = loadTimestampDB();
+    let removed = 0;
+    for (const [key, value] of Object.entries(db)) {
+      if (!key.startsWith("user::")) continue;
+      if (extractTimestamp(key.slice(6))) continue;
+      if (typeof value === "string" && !value.endsWith(":00.000Z")) { delete db[key]; removed++; }
+    }
+    if (removed > 0) { saveTimestampDB(db); console.log(`已清理 ${removed} 条旧的到达时间记录`); }
+  } catch (err) { console.error("清理旧时间记录失败:", err.message); }
+}
+cleanupOldArrivalEntries();
 
 // ========================
 // 消息判断
@@ -609,15 +651,20 @@ app.post("/v1/chat/completions", async (req, reply) => {
     if (tsDBDirty) saveTimestampDB(tsDB);
 
     // 补丁：Kelivo 没带时间戳时，用网关收到消息的时间给用户消息记时（只写进时间线，不改发给模型的内容）
-    const timelineInput = stampUserMessagesForTimeline(kelivoMessages, oldTimeline, tsDB);
+    const arrivalTimes = computeUserArrivalTimes(kelivoMessages);
+    const timelineInput = stampUserMessagesForTimeline(kelivoMessages, arrivalTimes);
     const finalTimeline = buildTimeline(timelineInput, tsDB);
     saveTimeline(finalTimeline);
 
     // Kelivo 发图时 content 常是数组。默认原样透传给视觉模型；
     // 如上游不支持图片，可设置 MULTIMODAL_MODE=text 退回文本占位。
-    const llmMessages = kelivoMessages
-      .map(prepareMessageForLLM)
-      .filter(Boolean);
+    const llmMessages = [];
+    for (const m of kelivoMessages) {
+      const prepared = prepareMessageForLLM(m);
+      if (!prepared) continue;
+      if (arrivalTimes.has(m)) arrivalTimes.set(prepared, arrivalTimes.get(m));
+      llmMessages.push(prepared);
+    }
 
     const oldEvents = stripPosition(
       oldTimeline.filter(isSpecialEvent).sort((a, b) => {
@@ -635,7 +682,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
       if (!eventTime) { llmMessages.push(event); continue; }
       let inserted = false;
       for (let i = 0; i < llmMessages.length; i++) {
-        const msgTime = extractTimestampWithMemory(llmMessages[i], tsDB);
+        const msgTime = getMessageTimeForInjection(llmMessages[i], tsDB, arrivalTimes);
         if (msgTime && msgTime >= eventTime) {
           llmMessages.splice(i, 0, event);
           inserted = true;
