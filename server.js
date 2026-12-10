@@ -326,6 +326,15 @@ function computeUserArrivalTimes(kelivoMessages) {
   return timeMap;
 }
 
+function latestUserTimeInTimeline(timeline) {
+  for (const msg of [...timeline].reverse()) {
+    if (msg.role !== "user") continue;
+    const t = extractTimestamp(normalizeContentToText(msg.content));
+    if (t) return t;
+  }
+  return null;
+}
+
 function stampUserMessagesForTimeline(kelivoMessages, timeMap) {
   return kelivoMessages.map(m => {
     if (!timeMap.has(m)) return m;
@@ -654,10 +663,25 @@ app.post("/v1/chat/completions", async (req, reply) => {
     if (tsDBDirty) saveTimestampDB(tsDB);
 
     // 补丁：Kelivo 没带时间戳时，用网关收到消息的时间给用户消息记时（只写进时间线，不改发给模型的内容）
-    const arrivalTimes = computeUserArrivalTimes(kelivoMessages);
-    const timelineInput = stampUserMessagesForTimeline(kelivoMessages, arrivalTimes);
-    const finalTimeline = buildTimeline(timelineInput, tsDB);
-    saveTimeline(finalTimeline);
+    // 补丁：只有"用户刚发了一条消息"的请求才更新时间线。
+    // Kelivo 的记忆整理、标题生成、工具调用续写等后台请求，最后一条往往不是用户消息，
+    // 而且可能只带一段旧记录；让它们改写时间线，唤醒就会以为用户很久没说话。
+    const lastDialogMsg = [...kelivoMessages].reverse().find(m => m.role !== "system");
+    const isUserTurn = lastDialogMsg && lastDialogMsg.role === "user";
+    const arrivalTimes = isUserTurn ? computeUserArrivalTimes(kelivoMessages) : new Map();
+    if (isUserTurn) {
+      const timelineInput = stampUserMessagesForTimeline(kelivoMessages, arrivalTimes);
+      const finalTimeline = buildTimeline(timelineInput, tsDB);
+      const newLast = latestUserTimeInTimeline(finalTimeline);
+      const oldLast = latestUserTimeInTimeline(oldTimeline);
+      if (oldLast && (!newLast || newLast < oldLast)) {
+        console.log(`时间线未更新：本次请求最后的用户消息比现有记录更旧（可能是后台请求），共 ${kelivoMessages.length} 条`);
+      } else {
+        saveTimeline(finalTimeline);
+      }
+    } else {
+      console.log(`时间线未更新：本次请求最后一条是 ${lastDialogMsg ? lastDialogMsg.role : "无"}，不是用户新消息（共 ${kelivoMessages.length} 条）`);
+    }
 
     // Kelivo 发图时 content 常是数组。默认原样透传给视觉模型；
     // 如上游不支持图片，可设置 MULTIMODAL_MODE=text 退回文本占位。
