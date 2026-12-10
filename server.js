@@ -303,7 +303,7 @@ function makeArrivalKey(msg, prevMsg) {
   return `${prevMsg ? prevMsg.role : "none"}::${prev}||user::${cur}`;
 }
 
-// 返回 Map(消息对象 -> Date)，只包含没有自带时间戳、但网关记录过到达时间的用户消息
+// 返回 Map(消息对象 -> Date)：网关记录过到达时间的用户消息
 function computeUserArrivalTimes(kelivoMessages) {
   const db = loadArrivalDB();
   const dialog = kelivoMessages.filter(m => m.role === "user" || m.role === "assistant");
@@ -314,7 +314,7 @@ function computeUserArrivalTimes(kelivoMessages) {
   for (let i = 0; i < dialog.length; i++) {
     const m = dialog[i];
     if (m.role !== "user") continue;
-    if (extractTimestamp(normalizeContentToText(m.content))) continue;
+    // 网关亲眼看到的到达时间最可靠：即使消息正文里出现了别的日期（比如注入的记忆里带日期），也以到达时间为准
     const key = makeArrivalKey(m, dialog[i - 1]);
     if (i === lastUserIdx && !db[key]) {
       db[key] = new Date().toISOString(); dirty = true;
