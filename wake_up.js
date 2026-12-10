@@ -454,6 +454,7 @@ async function runWakeUp() {
 
   const now = new Date();
   const diffMinutes = Math.floor((now - lastUserTime) / 1000 / 60);
+  console.log(`用户最后一条消息时间: ${formatDateTimeInTimeZone(lastUserTime, TIME_ZONE)}（${diffMinutes} 分钟前）`);
 
   if (!shouldWake(lastUserTime)) {
     console.log("\n暂不需要唤醒\n");

@@ -316,7 +316,10 @@ function computeUserArrivalTimes(kelivoMessages) {
     if (m.role !== "user") continue;
     if (extractTimestamp(normalizeContentToText(m.content))) continue;
     const key = makeArrivalKey(m, dialog[i - 1]);
-    if (i === lastUserIdx && !db[key]) { db[key] = new Date().toISOString(); dirty = true; }
+    if (i === lastUserIdx && !db[key]) {
+      db[key] = new Date().toISOString(); dirty = true;
+      console.log(`记录用户消息到达时间: ${formatDateTimeInTimeZone(new Date(), TIME_ZONE)}`);
+    }
     if (db[key]) timeMap.set(m, new Date(db[key]));
   }
   if (dirty) writeJsonAtomicSync(ARRIVAL_DB_FILE, db);
