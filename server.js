@@ -335,10 +335,10 @@ function latestUserTimeInTimeline(timeline) {
   return null;
 }
 
-// 汇总最近 24 小时内真正发出去的推送（最多 8 条）
-function buildPushRecap(events, tsDB) {
+// 最近 24 小时内真正发出去的推送，按时间排好，改写成模型一眼能认出的说法
+function collectRecentPushes(events, tsDB) {
   const now = Date.now();
-  const sent = [];
+  const list = [];
   for (const event of events) {
     const text = normalizeContentToText(event.content);
     if (/本次未发送/.test(text)) continue;
@@ -349,14 +349,15 @@ function buildPushRecap(events, tsDB) {
       .replace(/[）)]\s*$/, "")
       .replace(/^\S+\s+\S+\s+刚刚(?:给(?:宝宝|用户)发了|发送了)\s*(?:Bark|ntfy)?\s*推送?[：:]?\s*/i, "")
       .replace(/^\S+\s+\S+\s+刚刚给(?:宝宝|用户)发了\s*Bark[：:]?\s*/i, "");
-    sent.push({ time, body });
+    list.push({
+      time,
+      message: {
+        role: "assistant",
+        content: `（推送记录｜${formatDateTimeInTimeZone(time, TIME_ZONE)}｜你在她没说话时，主动发到她手机上的消息，她收到了：${body}）`
+      }
+    });
   }
-  if (sent.length === 0) return null;
-  const lines = sent.slice(-8).map(e => `- ${formatDateTimeInTimeZone(e.time, TIME_ZONE)}：${e.body}`);
-  return {
-    role: "assistant",
-    content: `（推送记录：这些是你最近不在聊天时，自己通过手机推送主动发给她的消息，她都收到了。\n${lines.join("\n")}）`
-  };
+  return list.sort((a, b) => a.time - b.time);
 }
 
 function stampUserMessagesForTimeline(kelivoMessages, timeMap) {
@@ -728,15 +729,28 @@ app.post("/v1/chat/completions", async (req, reply) => {
 
     console.log("本次注入的特殊事件数量:", oldEvents.length);
 
-    // 补丁：不再把推送记录按时间插进历史中间（换窗口、记录没时间时会插错位置，模型也容易忽略），
-    // 而是汇总成一条"推送记录"，放在用户最新一条消息前面。前面的历史不变，也更利于缓存。
-    const recap = buildPushRecap(oldEvents, tsDB);
-    if (recap) {
-      let lastUserIdx = -1;
-      for (let i = llmMessages.length - 1; i >= 0; i--) {
-        if (llmMessages[i].role === "user") { lastUserIdx = i; break; }
+    // 补丁：推送记录按时间夹在对话中间。
+    // 只认网关记录的用户消息到达时间（不猜正文里的日期）；没有时间的消息沿用前一条的时间，
+    // 保证顺序不乱；推送放在"它发生之后的第一条有时间的消息"前面。
+    const pushes = collectRecentPushes(oldEvents, tsDB);
+    if (pushes.length > 0) {
+      const merged = [];
+      let p = 0;
+      for (const msg of llmMessages) {
+        const own = arrivalTimes.get(msg);
+        if (own) {
+          while (p < pushes.length && pushes[p].time <= own) merged.push(pushes[p++].message);
+        }
+        merged.push(msg);
       }
-      if (lastUserIdx >= 0) llmMessages.splice(lastUserIdx, 0, recap);
+      if (p < pushes.length) {
+        let lastUserIdx = -1;
+        for (let i = merged.length - 1; i >= 0; i--) if (merged[i].role === "user") { lastUserIdx = i; break; }
+        const rest = pushes.slice(p).map(x => x.message);
+        if (lastUserIdx >= 0) merged.splice(lastUserIdx, 0, ...rest); else merged.push(...rest);
+      }
+      llmMessages.length = 0;
+      llmMessages.push(...merged);
     }
 
 
