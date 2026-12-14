@@ -335,6 +335,30 @@ function latestUserTimeInTimeline(timeline) {
   return null;
 }
 
+// 汇总最近 24 小时内真正发出去的推送（最多 8 条）
+function buildPushRecap(events, tsDB) {
+  const now = Date.now();
+  const sent = [];
+  for (const event of events) {
+    const text = normalizeContentToText(event.content);
+    if (/本次未发送/.test(text)) continue;
+    const time = extractTimestampWithMemory(event, tsDB);
+    if (!time || now - time.getTime() > 24 * 60 * 60 * 1000) continue;
+    const body = text
+      .replace(/^\s*[（(]\s*/, "")
+      .replace(/[）)]\s*$/, "")
+      .replace(/^\S+\s+\S+\s+刚刚(?:给(?:宝宝|用户)发了|发送了)\s*(?:Bark|ntfy)?\s*推送?[：:]?\s*/i, "")
+      .replace(/^\S+\s+\S+\s+刚刚给(?:宝宝|用户)发了\s*Bark[：:]?\s*/i, "");
+    sent.push({ time, body });
+  }
+  if (sent.length === 0) return null;
+  const lines = sent.slice(-8).map(e => `- ${formatDateTimeInTimeZone(e.time, TIME_ZONE)}：${e.body}`);
+  return {
+    role: "assistant",
+    content: `（推送记录：这些是你最近不在聊天时，自己通过手机推送主动发给她的消息，她都收到了。\n${lines.join("\n")}）`
+  };
+}
+
 function stampUserMessagesForTimeline(kelivoMessages, timeMap) {
   return kelivoMessages.map(m => {
     if (!timeMap.has(m)) return m;
@@ -704,19 +728,15 @@ app.post("/v1/chat/completions", async (req, reply) => {
 
     console.log("本次注入的特殊事件数量:", oldEvents.length);
 
-    for (const event of oldEvents) {
-      const eventTime = extractTimestampWithMemory(event, tsDB);
-      if (!eventTime) { llmMessages.push(event); continue; }
-      let inserted = false;
-      for (let i = 0; i < llmMessages.length; i++) {
-        const msgTime = getMessageTimeForInjection(llmMessages[i], tsDB, arrivalTimes);
-        if (msgTime && msgTime >= eventTime) {
-          llmMessages.splice(i, 0, event);
-          inserted = true;
-          break;
-        }
+    // 补丁：不再把推送记录按时间插进历史中间（换窗口、记录没时间时会插错位置，模型也容易忽略），
+    // 而是汇总成一条"推送记录"，放在用户最新一条消息前面。前面的历史不变，也更利于缓存。
+    const recap = buildPushRecap(oldEvents, tsDB);
+    if (recap) {
+      let lastUserIdx = -1;
+      for (let i = llmMessages.length - 1; i >= 0; i--) {
+        if (llmMessages[i].role === "user") { lastUserIdx = i; break; }
       }
-      if (!inserted) llmMessages.push(event);
+      if (lastUserIdx >= 0) llmMessages.splice(lastUserIdx, 0, recap);
     }
 
 
