@@ -2,6 +2,7 @@ require("dotenv").config({ quiet: true });
 const fs = require("fs");
 const path = require("path");
 const { buildNtfyPayload } = require("./ntfy_priority");
+const { isSpecialEventContent } = require("./special_events");
 const { ensureDataDir, runtimeDirectory, runtimeFile } = require("./runtime_paths");
 const { parseChatCompletionResponse } = require("./upstream_response");
 const {
@@ -397,6 +398,37 @@ function stripPosition(messages) {
   return messages.map(({ position, ...rest }) => rest);
 }
 
+// 补丁：数她最后一条消息之后，真正发出去的推送有几条
+function countUnansweredPushes(messages, lastUserTime) {
+  let count = 0;
+  for (const msg of messages) {
+    if (msg.role !== "assistant") continue;
+    const text = normalizeContentToText(msg.content);
+    if (!isSpecialEventContent(text) || /本次未发送/.test(text)) continue;
+    const t = parseTimelineTimestamp(text);
+    if (t && t > lastUserTime) count++;
+  }
+  return count;
+}
+
+// 补丁：推送语气约束。不管提示词来自文件、环境变量还是默认，都会加在最后。
+// 想自己改，可以在 Railway 变量里设 WAKE_TONE_RULES（用 \\n 换行）。
+function buildToneRules(unanswered) {
+  const custom = process.env.WAKE_TONE_RULES;
+  const rules = custom ? custom.replace(/\\n/g, "\n") : [
+    "- 语气要和你平时在聊天里跟她说话一样：温和、亲近、克制。推送是轻轻碰她一下，不是催她。",
+    "- 不威胁，不下最后通牒（比如“一分钟内不回我就……”“别让我等到发火”“别让我催第二遍”）。",
+    "- 不命令，不责怪她没回消息，不把“被冷落”的情绪压到她身上。",
+    "- 她没回，通常只是在上课、上班、路上、洗澡或者睡觉。这很正常，不需要追问。",
+    "- 如果前面的推送她还没回，不要加重语气；拿不准就输出 [NO_ACTION]。",
+    "- 简短，一两句就够。"
+  ].join("\n");
+  const status = unanswered > 0
+    ? `\n她最后一次说话之后，你已经主动推送过 ${unanswered} 次，她还没回。这次更要克制。\n`
+    : "";
+  return `\n\n## 推送语气要求（必须遵守）\n${rules}\n${status}`;
+}
+
 function buildWakePrompt(currentTime, diffMinutes, weatherContext = "") {
   // 优先读取独立的提示词文件（推荐方式）
   const promptFile = path.join(__dirname, "wake_prompt.txt");
@@ -461,8 +493,18 @@ async function runWakeUp() {
     return;
   }
 
+  // 补丁：她没回的推送攒到上限就先停，等她说话再说，避免一条比一条急
+  const unanswered = countUnansweredPushes(messages, lastUserTime);
+  const maxUnanswered = readNumberEnv("WAKE_MAX_UNANSWERED_PUSHES", 2, { min: 1 });
+  console.log(`她最后一条消息之后已发推送: ${unanswered} 条（上限 ${maxUnanswered}）`);
+  if (unanswered >= maxUnanswered) {
+    console.log("\n未回复的推送已达上限，等她回复后再唤醒\n");
+    return;
+  }
+
   const weatherContext = await fetchWeatherContext();
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext);
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext)
+    + buildToneRules(unanswered);
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
