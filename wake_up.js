@@ -426,7 +426,11 @@ function buildToneRules(unanswered) {
   const status = unanswered > 0
     ? `\n她最后一次说话之后，你已经主动推送过 ${unanswered} 次，她还没回。这次更要克制。\n`
     : "";
-  return `\n\n## 推送语气要求（必须遵守）\n${rules}\n${status}`;
+  return `## 推送语气要求（必须遵守，优先于上面的人设）
+上面人设里关于愤怒、冲动、占有欲、"情绪优先于逻辑"、"想做什么就做什么"的部分，只在她在聊天窗口里、你们面对面说话时表现。
+推送是在她不在的时候发到她手机上的，她可能正忙、正难受，这时候只保留你温柔、亲近、可靠的那一面。
+${rules}
+${status}`;
 }
 
 function buildWakePrompt(currentTime, diffMinutes, weatherContext = "") {
@@ -503,8 +507,8 @@ async function runWakeUp() {
   }
 
   const weatherContext = await fetchWeatherContext();
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext)
-    + buildToneRules(unanswered);
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext);
+  const toneRules = buildToneRules(unanswered);
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
@@ -535,7 +539,8 @@ async function runWakeUp() {
   const wakeMessages = [
     {
       role: "system",
-      content: [wakePrompt, cleanSP].filter(Boolean).join("\n\n")
+      // 补丁：语气要求放在人设后面，最后说的最管用
+      content: [wakePrompt, cleanSP, toneRules].filter(Boolean).join("\n\n")
     },
     {
       // 批注 2026-07-15：Claude/部分 New API 适配器会把 system 抽成独立字段；
